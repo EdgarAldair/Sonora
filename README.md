@@ -64,6 +64,23 @@ Account Linking so each person uses their own Sonora account.
 Each user links from the Alexa app, then says things like "ask Sonora to play
 reggaeton", "play the album The Better Life", or "play the playlist road trip".
 
+## Listening history
+
+Every play is stored per user in the `plays` table: track, artists, album, when
+it started, how long it was actually listened to, where the audio came from
+(stream, download, library, Navidrome) and whether it was played offline.
+
+- The app reports plays to `POST /api/plays`, including the ones made offline,
+  which are queued on the device and sent when the server is reachable again.
+- Alexa plays are recorded from the AudioPlayer events.
+- Older app versions are still counted from their lyrics and recent requests,
+  without exact listened time.
+- `GET /api/stats?year=2027` returns the yearly summary for the signed-in user:
+  minutes, top tracks, artists and albums, hours, weekdays, months, offline
+  minutes and what was saved during the year.
+
+Set `STATS_TZ_OFFSET_MINUTES` so hours and year boundaries match your timezone.
+
 ## Tests / CI
 
 CI runs a syntax check on every push and pull request (see
