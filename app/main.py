@@ -687,7 +687,8 @@ async def stream(
 
 
 @app.get("/api/lyrics/{video_id}")
-def lyrics(video_id: str, title: str = "", artist: str = "", _=Depends(require_token)):
+def lyrics(video_id: str, request: Request, title: str = "", artist: str = "", _=Depends(require_token)):
+    _record_play(_session_user_id(request), video_id, title=title, artist=artist)
     cached = _LYRICS_CACHE.get(video_id)
     if cached is not None:
         return cached
@@ -1272,6 +1273,7 @@ def delete_account(request: Request, _=Depends(require_token)):
         username = row["username"] if row else ""
         conn.execute("DELETE FROM playlists WHERE user_id = ?", (user_id,))
         conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+        conn.execute("DELETE FROM plays WHERE user_id = ?", (user_id,))
         if username != DEMO_USER:
             conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
         conn.commit()
@@ -1785,6 +1787,15 @@ async def recent_add(request: Request, track: dict = Body(...), _=Depends(requir
         conn.commit()
     finally:
         conn.close()
+    meta = _track_meta(track)
+    _record_play(
+        uid,
+        vid,
+        title=meta["title"],
+        artists=meta["artists"],
+        album=meta["album"],
+        duration=meta["duration"],
+    )
     return {"status": "ok"}
 
 
@@ -1798,6 +1809,532 @@ def recent_clear(request: Request, _=Depends(require_token)):
     finally:
         conn.close()
     return {"status": "ok"}
+
+
+_PLAY_DEDUPE_SECONDS = 45
+_PLAY_MERGE_SECONDS = 300
+_PLAY_FALLBACK_SECONDS = 210
+_PLAY_MIN_SECONDS = 30
+_PLAY_BATCH_LIMIT = 500
+_PLAY_ORIGINS = ("stream", "download", "library", "navidrome")
+STATS_TZ_OFFSET = int(os.getenv("STATS_TZ_OFFSET_MINUTES", "0") or 0)
+
+_PLAY_COLUMNS = {
+    "album": "TEXT",
+    "artists": "TEXT",
+    "listened_seconds": "REAL",
+    "offline": "INTEGER NOT NULL DEFAULT 0",
+    "origin": "TEXT",
+    "device": "TEXT",
+    "tz_offset": "INTEGER",
+    "client_id": "TEXT",
+}
+
+
+def _init_plays():
+    conn = _db()
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS plays ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, "
+            "video_id TEXT NOT NULL, title TEXT, artist TEXT, duration_seconds REAL, "
+            "source TEXT NOT NULL, played_at REAL NOT NULL)"
+        )
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(plays)")}
+        for name, kind in _PLAY_COLUMNS.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE plays ADD COLUMN {name} {kind}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS plays_user_time ON plays (user_id, played_at)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS plays_user_client ON plays (user_id, client_id) "
+            "WHERE client_id IS NOT NULL"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+_init_plays()
+
+
+def _artist_names(value):
+    if isinstance(value, str):
+        return [value.strip()] if value.strip() else []
+    names = []
+    for a in value or []:
+        name = a.get("name") if isinstance(a, dict) else a
+        if isinstance(name, str) and name.strip():
+            names.append(name.strip())
+    return names
+
+
+def _track_meta(track):
+    names = _artist_names(track.get("artists")) or _artist_names(track.get("artist"))
+    duration = track.get("durationSeconds") or _len_to_secs(track.get("duration"))
+    return {
+        "title": (track.get("title") or "").strip(),
+        "artists": names,
+        "album": (track.get("album") or "").strip(),
+        "duration": duration,
+    }
+
+
+def _lookup_play_meta(video_id):
+    if video_id.startswith(("nav:", "lib:")):
+        return None
+    try:
+        watch = ytmusic.get_watch_playlist(videoId=video_id, limit=1)
+        tracks = watch.get("tracks") or []
+    except Exception:
+        tracks = []
+    for t in tracks:
+        if t.get("videoId") == video_id:
+            return _track_meta(_watch_track_result(t))
+    return None
+
+
+_PLAY_META_UPDATE = (
+    "UPDATE plays SET title = COALESCE(NULLIF(title, ''), ?), "
+    "artist = COALESCE(NULLIF(artist, ''), ?), "
+    "artists = COALESCE(NULLIF(artists, ''), ?), "
+    "album = COALESCE(NULLIF(album, ''), ?), "
+    "duration_seconds = COALESCE(duration_seconds, ?) WHERE id = ?"
+)
+
+
+def _play_meta_params(meta, play_id):
+    names = meta.get("artists") or []
+    return (
+        meta.get("title") or "",
+        ", ".join(names),
+        json.dumps(names) if names else "",
+        meta.get("album") or "",
+        meta.get("duration"),
+        play_id,
+    )
+
+
+def _known_play_meta(conn, video_id):
+    row = conn.execute(
+        "SELECT title, artists, artist, album, duration_seconds FROM plays "
+        "WHERE video_id = ? AND title != '' "
+        "ORDER BY (album IS NULL OR album = ''), duration_seconds IS NULL, played_at DESC LIMIT 1",
+        (video_id,),
+    ).fetchone()
+    if not row:
+        return {}
+    try:
+        names = json.loads(row["artists"]) if row["artists"] else []
+    except ValueError:
+        names = []
+    return {
+        "title": row["title"] or "",
+        "artists": names or _artist_names(row["artist"]),
+        "album": row["album"] or "",
+        "duration": row["duration_seconds"],
+    }
+
+
+def _merge_play_meta(meta, known):
+    return {
+        "title": meta.get("title") or known.get("title") or "",
+        "artists": meta.get("artists") or known.get("artists") or [],
+        "album": meta.get("album") or known.get("album") or "",
+        "duration": meta.get("duration") or known.get("duration"),
+    }
+
+
+def _fill_play_meta(play_id, video_id):
+    meta = _lookup_play_meta(video_id)
+    if not meta:
+        return
+    conn = _db()
+    try:
+        conn.execute(_PLAY_META_UPDATE, _play_meta_params(meta, play_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _fill_play_meta_later(play_id, video_id, meta):
+    if meta.get("title") and meta.get("duration") and meta.get("album"):
+        return
+    threading.Thread(
+        target=_fill_play_meta, args=(play_id, video_id), daemon=True
+    ).start()
+
+
+def _record_play(uid, video_id, title="", artist="", duration=None, source="app", album="", artists=None):
+    if not uid or not video_id:
+        return
+    now = time.time()
+    meta = {
+        "title": (title or "").strip(),
+        "artists": artists or _artist_names(artist),
+        "album": (album or "").strip(),
+        "duration": duration,
+    }
+    conn = _db()
+    try:
+        last = conn.execute(
+            "SELECT id, played_at, client_id, duration_seconds FROM plays "
+            "WHERE user_id = ? AND video_id = ? ORDER BY played_at DESC LIMIT 1",
+            (uid, video_id),
+        ).fetchone()
+        meta = _merge_play_meta(meta, _known_play_meta(conn, video_id))
+        age = now - last["played_at"] if last else None
+        reported = (
+            last is not None
+            and last["client_id"]
+            and age < (last["duration_seconds"] or 600) + 60
+        )
+        if last is not None and (age < _PLAY_DEDUPE_SECONDS or reported):
+            play_id = last["id"]
+            conn.execute(_PLAY_META_UPDATE, _play_meta_params(meta, play_id))
+        else:
+            names = meta["artists"]
+            cur = conn.execute(
+                "INSERT INTO plays (user_id, video_id, title, artist, artists, album, "
+                "duration_seconds, source, played_at, tz_offset) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    uid,
+                    video_id,
+                    meta["title"],
+                    ", ".join(names),
+                    json.dumps(names) if names else "",
+                    meta["album"],
+                    meta["duration"],
+                    source,
+                    now,
+                    STATS_TZ_OFFSET,
+                ),
+            )
+            play_id = cur.lastrowid
+        conn.commit()
+    finally:
+        conn.close()
+    _fill_play_meta_later(play_id, video_id, meta)
+
+
+def _set_play_listened(uid, video_id, seconds, source):
+    if not uid or not video_id or seconds is None or seconds < 0:
+        return
+    conn = _db()
+    try:
+        row = conn.execute(
+            "SELECT id, listened_seconds FROM plays WHERE user_id = ? AND video_id = ? "
+            "AND source = ? ORDER BY played_at DESC LIMIT 1",
+            (uid, video_id, source),
+        ).fetchone()
+        if row and seconds > (row["listened_seconds"] or 0):
+            conn.execute(
+                "UPDATE plays SET listened_seconds = ? WHERE id = ?", (seconds, row["id"])
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def _as_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _store_reported_play(conn, uid, item, now):
+    video_id = item.get("videoId")
+    client_id = item.get("id")
+    started = _as_number(item.get("startedAt"))
+    listened = _as_number(item.get("listenedSeconds"))
+    if not isinstance(video_id, str) or not video_id or not isinstance(client_id, str) or not client_id:
+        return None
+    if started is None or listened is None or listened < 0:
+        return None
+    started = min(started, now)
+    meta = _track_meta(item)
+    if meta["duration"]:
+        listened = min(listened, float(meta["duration"]) * 1.5 + 30)
+    origin = item.get("origin") if item.get("origin") in _PLAY_ORIGINS else "stream"
+    offline = 1 if item.get("offline") else 0
+    tz_offset = _as_number(item.get("tzOffsetMinutes"))
+    tz_offset = int(tz_offset) if tz_offset is not None and abs(tz_offset) <= 900 else STATS_TZ_OFFSET
+    device = str(item.get("device") or "")[:40]
+    client_id = client_id[:80]
+    row = conn.execute(
+        "SELECT id FROM plays WHERE user_id = ? AND client_id = ?", (uid, client_id)
+    ).fetchone()
+    if row is None:
+        row = conn.execute(
+            "SELECT id FROM plays WHERE user_id = ? AND video_id = ? AND client_id IS NULL "
+            "AND source = 'app' AND ABS(played_at - ?) <= ? ORDER BY ABS(played_at - ?) LIMIT 1",
+            (uid, video_id, started, _PLAY_MERGE_SECONDS, started),
+        ).fetchone()
+    meta = _merge_play_meta(meta, _known_play_meta(conn, video_id))
+    names = meta["artists"]
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO plays (user_id, video_id, title, artist, artists, album, duration_seconds, "
+            "source, played_at, listened_seconds, offline, origin, device, tz_offset, client_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'app', ?, ?, ?, ?, ?, ?, ?)",
+            (
+                uid,
+                video_id,
+                meta["title"],
+                ", ".join(names),
+                json.dumps(names) if names else "",
+                meta["album"],
+                meta["duration"],
+                started,
+                listened,
+                offline,
+                origin,
+                device,
+                tz_offset,
+                client_id,
+            ),
+        )
+        play_id = cur.lastrowid
+    else:
+        play_id = row["id"]
+        conn.execute(
+            "UPDATE plays SET played_at = ?, listened_seconds = ?, offline = ?, origin = ?, "
+            "device = ?, tz_offset = ?, client_id = ? WHERE id = ?",
+            (started, listened, offline, origin, device, tz_offset, client_id, play_id),
+        )
+        conn.execute(_PLAY_META_UPDATE, _play_meta_params(meta, play_id))
+    return play_id, video_id, meta
+
+
+@app.post("/api/plays")
+def report_plays(request: Request, body: dict = Body(...), _=Depends(require_token)):
+    uid = _uid_or_401(request)
+    items = body.get("plays")
+    if not isinstance(items, list):
+        raise HTTPException(status_code=400, detail="plays required")
+    if len(items) > _PLAY_BATCH_LIMIT:
+        raise HTTPException(status_code=413, detail="too many plays")
+    now = time.time()
+    stored = []
+    conn = _db()
+    try:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            result = _store_reported_play(conn, uid, item, now)
+            if result:
+                stored.append(result)
+        conn.commit()
+    finally:
+        conn.close()
+    for play_id, video_id, meta in stored:
+        _fill_play_meta_later(play_id, video_id, meta)
+    return {"status": "ok", "accepted": len(stored)}
+
+
+def _play_artists(row):
+    try:
+        names = json.loads(row["artists"]) if row["artists"] else []
+    except ValueError:
+        names = []
+    return names or _artist_names(row["artist"])
+
+
+def _year_bounds(year, tz_minutes):
+    import calendar
+
+    shift = tz_minutes * 60
+    return (
+        calendar.timegm((year, 1, 1, 0, 0, 0)) - shift,
+        calendar.timegm((year + 1, 1, 1, 0, 0, 0)) - shift,
+    )
+
+
+def _saved_counts(conn, uid, start, end):
+    def count(sql):
+        return conn.execute(sql, (uid, start, end)).fetchone()[0]
+
+    return {
+        "favoriteSongs": count(
+            "SELECT COUNT(*) FROM fav_songs WHERE user_id = ? AND added_at >= ? AND added_at < ?"
+        ),
+        "favoriteArtists": count(
+            "SELECT COUNT(*) FROM fav_artists WHERE user_id = ? AND added_at >= ? AND added_at < ?"
+        ),
+        "savedAlbums": count(
+            "SELECT COUNT(*) FROM saved_albums WHERE user_id = ? AND added_at >= ? AND added_at < ?"
+        ),
+        "savedToLibrary": count(
+            "SELECT COUNT(*) FROM library_items WHERE user_id = ? AND added_at >= ? AND added_at < ?"
+        ),
+        "playlistsCreated": count(
+            "SELECT COUNT(*) FROM playlists WHERE user_id = ? AND created_at >= ? AND created_at < ?"
+        ),
+        "playlistTracksAdded": count(
+            "SELECT COUNT(*) FROM playlist_tracks t JOIN playlists p ON p.id = t.playlist_id "
+            "WHERE p.user_id = ? AND t.added_at >= ? AND t.added_at < ?"
+        ),
+    }
+
+
+def _longest_streak(days):
+    import datetime as _dt
+
+    best = run = 0
+    prev = None
+    for day in sorted(days):
+        current = _dt.date.fromisoformat(day)
+        run = run + 1 if prev and (current - prev).days == 1 else 1
+        best = max(best, run)
+        prev = current
+    return best
+
+
+@app.get("/api/stats")
+def play_stats(
+    request: Request,
+    year: int | None = None,
+    limit: int = 20,
+    tz: int | None = None,
+    _=Depends(require_token),
+):
+    uid = _uid_or_401(request)
+    default_tz = STATS_TZ_OFFSET if tz is None else max(-900, min(900, tz))
+    year = year or time.gmtime(time.time() + default_tz * 60).tm_year
+    start, end = _year_bounds(year, default_tz)
+    limit = max(1, min(limit, 100))
+    conn = _db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM plays WHERE user_id = ? AND played_at >= ? AND played_at < ? "
+            "ORDER BY played_at",
+            (uid, start, end),
+        ).fetchall()
+        saved = _saved_counts(conn, uid, start, end)
+    finally:
+        conn.close()
+
+    tracks: dict[str, dict] = {}
+    artists: dict[str, dict] = {}
+    albums: dict[tuple, dict] = {}
+    months: dict[str, float] = {}
+    days: dict[str, float] = {}
+    hours = [0.0] * 24
+    weekdays = [0.0] * 7
+    by_source: dict[str, float] = {}
+    by_origin: dict[str, float] = {}
+    total = offline_seconds = 0.0
+    counted = completed = skipped = 0
+    first = None
+
+    def bump(bucket, key, base, seconds, counts):
+        entry = bucket.setdefault(key, {**base, "plays": 0, "seconds": 0.0})
+        entry["seconds"] += seconds
+        if counts:
+            entry["plays"] += 1
+        return entry
+
+    for i, r in enumerate(rows):
+        duration = r["duration_seconds"]
+        listened = r["listened_seconds"]
+        if listened is None:
+            listened = duration or _PLAY_FALLBACK_SECONDS
+            if i + 1 < len(rows):
+                listened = min(listened, rows[i + 1]["played_at"] - r["played_at"])
+        threshold = min(_PLAY_MIN_SECONDS, duration * 0.5) if duration else _PLAY_MIN_SECONDS
+        counts = listened >= threshold
+        offset = r["tz_offset"] if r["tz_offset"] is not None else default_tz
+        local = time.gmtime(r["played_at"] + offset * 60)
+        day = time.strftime("%Y-%m-%d", local)
+        total += listened
+        months[day[:7]] = months.get(day[:7], 0.0) + listened
+        days[day] = days.get(day, 0.0) + listened
+        hours[local.tm_hour] += listened
+        weekdays[local.tm_wday] += listened
+        by_source[r["source"]] = by_source.get(r["source"], 0.0) + listened
+        origin = r["origin"] or "stream"
+        by_origin[origin] = by_origin.get(origin, 0.0) + listened
+        if r["offline"]:
+            offline_seconds += listened
+        if counts:
+            counted += 1
+            if duration and listened >= duration * 0.8:
+                completed += 1
+        else:
+            skipped += 1
+        names = _play_artists(r)
+        title = r["title"] or ""
+        album = r["album"] or ""
+        if first is None and counts:
+            first = {
+                "videoId": r["video_id"],
+                "title": title,
+                "artist": ", ".join(names),
+                "date": day,
+            }
+        t = bump(
+            tracks,
+            r["video_id"],
+            {"videoId": r["video_id"], "title": "", "artist": "", "album": ""},
+            listened,
+            counts,
+        )
+        t["title"] = title or t["title"]
+        t["artist"] = ", ".join(names) or t["artist"]
+        t["album"] = album or t["album"]
+        for name in names:
+            bump(artists, name.lower(), {"name": name}, listened, counts)
+        if album:
+            lead = names[0] if names else ""
+            bump(
+                albums,
+                (album.lower(), lead.lower()),
+                {"album": album, "artist": lead},
+                listened,
+                counts,
+            )
+
+    def top(bucket):
+        ranked = sorted(
+            (x for x in bucket.values() if x["plays"]),
+            key=lambda x: (x["plays"], x["seconds"]),
+            reverse=True,
+        )
+        return [
+            {**{k: v for k, v in x.items() if k != "seconds"}, "minutes": round(x["seconds"] / 60)}
+            for x in ranked[:limit]
+        ]
+
+    def minutes(mapping):
+        return {k: round(v / 60) for k, v in sorted(mapping.items())}
+
+    top_day = max(days.items(), key=lambda x: x[1]) if days else None
+    return {
+        "year": year,
+        "tzOffsetMinutes": default_tz,
+        "plays": counted,
+        "skips": skipped,
+        "completedPlays": completed,
+        "minutes": round(total / 60),
+        "offlineMinutes": round(offline_seconds / 60),
+        "distinctTracks": sum(1 for x in tracks.values() if x["plays"]),
+        "distinctArtists": sum(1 for x in artists.values() if x["plays"]),
+        "distinctAlbums": sum(1 for x in albums.values() if x["plays"]),
+        "activeDays": len(days),
+        "longestStreakDays": _longest_streak(days),
+        "topDay": {"date": top_day[0], "minutes": round(top_day[1] / 60)} if top_day else None,
+        "firstPlay": first,
+        "topTracks": top(tracks),
+        "topArtists": top(artists),
+        "topAlbums": top(albums),
+        "months": [{"month": m, "minutes": v} for m, v in minutes(months).items()],
+        "hours": [round(v / 60) for v in hours],
+        "weekdays": [round(v / 60) for v in weekdays],
+        "bySource": minutes(by_source),
+        "byOrigin": minutes(by_origin),
+        "saved": saved,
+    }
 
 
 @app.on_event("startup")
@@ -2105,6 +2642,13 @@ def _record_alexa_recent(token, item):
         conn.commit()
     finally:
         conn.close()
+    _record_play(
+        uid,
+        vid,
+        title=track["title"],
+        artists=[a["name"] for a in track["artists"]],
+        source="alexa",
+    )
 
 
 def _alexa_search(query):
@@ -2328,6 +2872,9 @@ def _alexa_save_state(key, state):
         conn.close()
 
 
+_ALEXA_RESUME_MS = 5000
+
+
 @app.post("/alexa")
 async def alexa(request: Request):
     body = await request.json()
@@ -2368,13 +2915,23 @@ async def alexa(request: Request):
             try:
                 idx = state.get("index", 0)
                 queue = state.get("queue") or []
-                if 0 <= idx < len(queue):
+                if 0 <= idx < len(queue) and offset < _ALEXA_RESUME_MS:
                     _record_alexa_recent(user_token, queue[idx])
             except Exception:
                 pass
         elif sub in ("PlaybackStopped", "PlaybackNearlyFinished"):
             state["offset"] = offset
             _alexa_save_state(user_key, state)
+        if sub in ("PlaybackStopped", "PlaybackFinished") and "|" in token:
+            try:
+                _set_play_listened(
+                    _uid_for_token(user_token),
+                    token.split("|", 1)[1],
+                    offset / 1000,
+                    "alexa",
+                )
+            except Exception:
+                pass
         if sub == "PlaybackNearlyFinished":
             nxt = state["index"] + 1
             if 0 <= nxt < len(state["queue"]):
